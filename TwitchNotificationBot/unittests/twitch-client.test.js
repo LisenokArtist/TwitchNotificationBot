@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { TwitchClient, PollStrategy, WebSocketStrategy, parseTwitchObservation } = require('../twitch');
+const { retryDelayMs } = require('../twitch/retryDelay');
 
 /**
  * @param {number} status
@@ -132,12 +133,17 @@ FakeSocket.latest = null;
 function manualClock() {
     /** @type {(() => Promise<void>) | null} */
     let scheduled = null;
+    /** @type {number[]} */
+    const delays = [];
     return {
+        delays,
         clock: {
             /**
              * @param {() => Promise<void>} fn
+             * @param {number} [ms]
              */
-            every(fn) {
+            every(fn, ms) {
+                delays.push(ms ?? 0);
                 scheduled = fn;
             },
             stop() {
@@ -333,6 +339,11 @@ describe('Twitch observation', function () {
         const { client } = clientWith(tokenFile, () => tokenResponse('token-a'));
         assert.throws(() => new PollStrategy(client, 0), /не меньше 1/);
         assert.doesNotThrow(() => new PollStrategy(client, 2, { clock: { every() {}, stop() {} } }));
+        assert.equal(retryDelayMs(1), 60 * 1000);
+        assert.equal(retryDelayMs(2), 2 * 60 * 1000);
+        assert.equal(retryDelayMs(3), 4 * 60 * 1000);
+        assert.equal(retryDelayMs(4), 5 * 60 * 1000);
+        assert.equal(retryDelayMs(8), 5 * 60 * 1000);
     });
 
     it('reports start, update and end, and keeps the previous stream when helix fails', async function () {
@@ -392,6 +403,7 @@ describe('Twitch observation', function () {
             'updated:Next',
             'ended:Next'
         ]);
+        assert.deepEqual(clock.delays, [10 * 60 * 1000, 60 * 1000, 10 * 60 * 1000]);
     });
 
     it('emits an update when the preview interval elapses and when the title changes', async function () {
@@ -653,5 +665,82 @@ describe('Twitch observation', function () {
         await strategy.stop();
         socketStrategy = null;
         assert.equal(socket.closed, true);
+    });
+
+    it('pauses chats and retries the poll when the socket closes', async function () {
+        const tokenFile = tempTokenFile();
+        files.push(tokenFile);
+        /** @type {number[]} */
+        const delays = [];
+        /** @type {Array<() => void>} */
+        const pending = [];
+        const { client } = clientWith(tokenFile, (url) => {
+            if (url.includes('/oauth2/token')) {
+                return tokenResponse('token-a');
+            }
+            if (url.includes('/users')) {
+                return jsonResponse(200, { data: [{ id: '42', login: 'bob', display_name: 'Bob' }] });
+            }
+            if (url.includes('/streams')) {
+                return jsonResponse(500, { message: 'unavailable' });
+            }
+            if (url.includes('/conduits/shards')) {
+                return jsonResponse(200, { data: [{ id: '0', status: 'enabled' }] });
+            }
+            if (url.includes('/conduits') && url.includes('GET') === false) {
+                return jsonResponse(200, { data: [{ id: 'conduit-1', shard_count: 1 }] });
+            }
+            if (url.includes('/subscriptions')) {
+                return jsonResponse(202, { data: [{ id: 'sub' }] });
+            }
+            return jsonResponse(200, { data: [] });
+        });
+        /** @type {string[]} */
+        const events = [];
+        const strategy = new WebSocketStrategy(client, {
+            WebSocket: FakeSocket,
+            url: 'wss://example/ws',
+            /**
+             * @param {() => void} fn
+             * @param {number} ms
+             */
+            schedule(fn, ms) {
+                delays.push(ms);
+                pending.push(fn);
+                return () => {
+                    const index = pending.indexOf(fn);
+                    if (index >= 0) {
+                        pending.splice(index, 1);
+                    }
+                };
+            }
+        });
+        socketStrategy = strategy;
+        const starting = strategy.start(['bob'], {
+            /**
+             * @param {unknown[]} streams
+             */
+            onStreamUpdated(streams) {
+                events.push(`updated:${streams.length}`);
+            },
+            onStreamStarted() {
+            },
+            onStreamEnded() {
+            }
+        });
+        await waitFor(() => FakeSocket.latest !== null);
+        const socket = FakeSocket.latest;
+        assert.ok(socket);
+        socket.receive({
+            metadata: { message_type: 'session_welcome' },
+            payload: { session: { id: 'sess-1', keepalive_timeout_seconds: 30 } }
+        });
+        await starting;
+        assert.equal(strategy.notificationsEnabled(), false);
+        assert.equal(delays[0], 60 * 1000);
+
+        socket.close();
+        assert.equal(delays.length, 1);
+        assert.equal(events.length, 0);
     });
 });

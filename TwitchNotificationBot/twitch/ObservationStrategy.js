@@ -21,6 +21,14 @@ class ObservationStrategy {
      */
     async stop() {
     }
+
+    /**
+     * Пока Twitch не прислал свежие данные, чаты не отправляют уведомления.
+     * @returns {boolean}
+     */
+    notificationsEnabled() {
+        return true;
+    }
 }
 
 module.exports = { ObservationStrategy };

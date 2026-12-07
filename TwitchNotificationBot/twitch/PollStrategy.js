@@ -1,6 +1,7 @@
 const { ObservationStrategy } = require('./ObservationStrategy');
 const { assertPollInterval, assertPreviewRefresh } = require('./observationSettings');
 const { restoreLiveSet } = require('./liveState');
+const { retryDelayMs, retryDelayMinutes } = require('./retryDelay');
 /** @typedef {import('../domain/twitch/TwitchApiModels').StreamResponse} StreamResponse */
 /** @typedef {import('../ports/StreamObserver').StreamObserver} StreamObserver */
 /** @typedef {import('./TwitchClient').TwitchClient} TwitchClient */
@@ -28,6 +29,7 @@ const MINUTE_MS = 60 * 1000;
  * Если они не менялись дольше заданного промежутка, обновление всё равно уходит,
  * чтобы получатель мог заменить прикреплённое превью.
  * Ошибочный ответ не считается концом стрима и не останавливает следующий опрос.
+ * Пока ответ не приходит, пауза растёт до 5 минут и уведомления в чаты не уходят.
  * Уже известные эфиры читаются до первого запроса, чтобы перезапуск не слал повторный старт.
  */
 class PollStrategy extends ObservationStrategy {
@@ -78,6 +80,20 @@ class PollStrategy extends ObservationStrategy {
     #running = false;
     /** @type {boolean} */
     #busy = false;
+    /** @type {boolean} */
+    #linked = false;
+    /** @type {number} */
+    #failures = 0;
+    /** @type {ReturnType<typeof setInterval> | null} */
+    #statusTimer = null;
+
+    /**
+     * Свежие данные Helix уже получены. Пока идёт переподключение, чаты молчат.
+     * @returns {boolean}
+     */
+    notificationsEnabled() {
+        return this.#linked;
+    }
 
     /**
      * Сразу спрашивает Helix, затем повторяет запрос с заданным интервалом.
@@ -94,12 +110,8 @@ class PollStrategy extends ObservationStrategy {
 
         restoreLiveSet(this.#logins, this.#restored, this.#live, this.#shownAt);
         this.#running = true;
+        this.#armStatus();
         await this.#tick();
-        if (!this.#running) {
-            return;
-        }
-
-        this.#clock.every(() => this.#tick(), this.#intervalMs);
     }
 
     /**
@@ -108,6 +120,7 @@ class PollStrategy extends ObservationStrategy {
      */
     async stop() {
         this.#running = false;
+        this.#clearStatus();
         this.#clock.stop();
     }
 
@@ -122,15 +135,75 @@ class PollStrategy extends ObservationStrategy {
         this.#busy = true;
         try {
             const statuses = await this.#client.getStreamStatuses(this.#logins);
-            if (this.#running) {
-                this.#apply(statuses);
+            if (!this.#running) {
+                return;
+            }
+
+            const wasDown = !this.#linked;
+            const hadFailures = this.#failures > 0;
+            this.#failures = 0;
+            this.#linked = true;
+            this.#apply(statuses);
+            if (wasDown) {
+                this.#clock.stop();
+                this.#clock.every(() => this.#tick(), this.#intervalMs);
+                console.log(hadFailures
+                    ? 'Twitch: связь восстановлена, уведомления продолжаются.'
+                    : 'Twitch: подключен, уведомления идут.');
             }
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            console.log(`Опрос стримов не выполнен: ${message}`);
+            this.#fail(message);
         } finally {
             this.#busy = false;
         }
+    }
+
+    /**
+     * @param {string} reason
+     */
+    #fail(reason) {
+        if (!this.#running) {
+            return;
+        }
+
+        this.#linked = false;
+        this.#failures += 1;
+        const delay = retryDelayMs(this.#failures);
+        const minutes = retryDelayMinutes(delay);
+        console.log(`Twitch: данных нет (${reason}). Уведомления приостановлены. Следующий опрос через ${minutes} мин.`);
+        this.#clock.stop();
+        this.#clock.every(() => this.#tick(), delay);
+    }
+
+    #armStatus() {
+        this.#clearStatus();
+        this.#statusTimer = setInterval(() => {
+            this.#logStatus();
+        }, 5 * 60 * 1000);
+    }
+
+    #clearStatus() {
+        if (this.#statusTimer === null) {
+            return;
+        }
+
+        clearInterval(this.#statusTimer);
+        this.#statusTimer = null;
+    }
+
+    #logStatus() {
+        if (!this.#running) {
+            return;
+        }
+
+        if (this.#linked) {
+            console.log('Twitch: подключен, уведомления идут.');
+            return;
+        }
+
+        const minutes = retryDelayMinutes(retryDelayMs(this.#failures));
+        console.log(`Twitch: переподключение, уведомления приостановлены. Следующий опрос через ${minutes} мин.`);
     }
 
     /**

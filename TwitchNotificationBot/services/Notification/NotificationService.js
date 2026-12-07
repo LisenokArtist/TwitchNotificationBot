@@ -271,6 +271,12 @@ class NotificationService extends ServiceBase {
      * Срабатывает когда таймер отработал свой интервал
      */
     async #onTimerCallback() {
+        if (!this.#twitchReady()) {
+            console.log('Twitch переподключается, отправка в чаты ждёт.');
+            this.#tryStartTimer();
+            return;
+        }
+
         try {
             do {
                 const item = this.queue.peek();
@@ -300,6 +306,19 @@ class NotificationService extends ServiceBase {
             console.log(`Notification responds paused with error:${e}`);
             this.#tryStartTimer();
         }
+    }
+
+    /**
+     * Пока Twitch не получает данные, уже поставленные уведомления остаются в очереди.
+     * @returns {boolean}
+     */
+    #twitchReady() {
+        const twitch = /** @type {{ notificationsEnabled?: () => boolean }} */ (this.twitch);
+        if (typeof twitch?.notificationsEnabled !== 'function') {
+            return true;
+        }
+
+        return twitch.notificationsEnabled();
     }
 
     /**

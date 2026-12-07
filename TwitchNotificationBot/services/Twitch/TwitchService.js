@@ -121,6 +121,14 @@ class TwitchService extends ServiceBase {
     }
 
     /**
+     * Чат можно беспокоить, только когда Twitch уже прислал свежие данные.
+     * @returns {boolean}
+     */
+    notificationsEnabled() {
+        return this.strategy.notificationsEnabled();
+    }
+
+    /**
      * @returns {Promise<void>}
      */
     async #beginStrategy() {

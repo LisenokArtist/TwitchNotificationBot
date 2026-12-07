@@ -74,6 +74,43 @@ describe('NotificationService queue', function () {
         assert.equal(service.queue.length, 1);
         assert.equal(service.queue.peek()?.respondTo, NotificationRespondProvider.ToTelegram);
     });
+
+    it('keeps a queued chat silent while Twitch has no data', async function () {
+        service = new NotificationService(
+            {
+                twitchMonitorChannelNames: ['bob'],
+                discordGuildId: '1',
+                discordRespondChannelId: '2',
+                telegramRespondChannelId: '3',
+                telegramRespondThreadId: null,
+                messagesStartAnnouncement: ['Стрим начался!'],
+                messagesEndAnnouncement: ['Стрим закончился.']
+            },
+            /** @type {import('../services/Twitch/TwitchService').TwitchService} */ ({
+                notificationsEnabled() {
+                    service.retryInSeconds = 3600;
+                    return false;
+                }
+            }),
+            /** @type {import('../services/Discord/DiscordService').DiscordService} */ ({
+                isEnabled() {
+                    return true;
+                },
+                async getRespondChannel() {
+                    throw new Error('discord should wait');
+                }
+            }),
+            /** @type {import('../services/Telegram/TelegramService').TelegramService} */ ({
+                isEnabled() {
+                    return true;
+                }
+            })
+        );
+        service.retryInSeconds = 0;
+        service.onStreamStarted([stream()]);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.equal(service.queue.length, 2);
+    });
 });
 
 /**

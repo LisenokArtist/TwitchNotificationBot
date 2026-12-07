@@ -2,6 +2,7 @@ const { ObservationStrategy } = require('./ObservationStrategy');
 const { TwitchError } = require('./TwitchError');
 const { assertPreviewRefresh } = require('./observationSettings');
 const { restoreLiveSet } = require('./liveState');
+const { retryDelayMs, retryDelayMinutes, MINUTE_MS } = require('./retryDelay');
 /** @typedef {import('../domain/twitch/TwitchApiModels').StreamResponse} StreamResponse */
 /** @typedef {import('../ports/StreamObserver').StreamObserver} StreamObserver */
 /** @typedef {import('./TwitchClient').TwitchClient} TwitchClient */
@@ -9,8 +10,7 @@ const { restoreLiveSet } = require('./liveState');
 
 const DEFAULT_URL = 'wss://eventsub.wss.twitch.tv/ws';
 const WELCOME_TIMEOUT_MS = 10 * 1000;
-const MAX_RECONNECTS = 5;
-const MINUTE_MS = 60 * 1000;
+const STATUS_MS = 5 * 60 * 1000;
 
 /**
  * Минимальный сокет: слушаем сообщения и закрываем соединение.
@@ -31,6 +31,7 @@ const MINUTE_MS = 60 * 1000;
  * @property {number} [previewRefreshMinutes]
  * @property {() => number} [now]
  * @property {() => import('./liveState').LiveRecord[]} [restored]
+ * @property {(fn: () => void, ms: number) => () => void} [schedule]
  */
 
 /**
@@ -39,6 +40,7 @@ const MINUTE_MS = 60 * 1000;
  * Прямой транспорт websocket Twitch открывает только пользовательским токеном, его здесь нет.
  * Смена названия или игры и долгая пауза без изменений дают одно и то же обновление.
  * stream.online приходит только в момент старта эфира, поэтому уже идущие стримы читаются из Helix один раз после подписки.
+ * Если данные перестают приходить, уведомления замолкают, а опрос повторяется всё реже, но не реже раза в 5 минут.
  */
 class WebSocketStrategy extends ObservationStrategy {
     /**
@@ -58,8 +60,10 @@ class WebSocketStrategy extends ObservationStrategy {
         this.#previewRefreshMs = previewRefreshMinutes * MINUTE_MS;
         /** @type {() => number} */
         this.#now = options?.now ?? Date.now;
-        /** @type {(() => import('./liveState').LiveRecord[]) | undefined} */
+        /** @type {() => import('./liveState').LiveRecord[] | undefined} */
         this.#restored = options?.restored;
+        /** @type {(fn: () => void, ms: number) => () => void} */
+        this.#schedule = options?.schedule ?? defaultSchedule;
     }
 
     /** @type {TwitchClient} */
@@ -74,6 +78,8 @@ class WebSocketStrategy extends ObservationStrategy {
     #now;
     /** @type {(() => import('./liveState').LiveRecord[]) | undefined} */
     #restored;
+    /** @type {(fn: () => void, ms: number) => () => void} */
+    #schedule;
     /** @type {ReturnType<typeof setInterval> | null} */
     #previewTimer = null;
     /** @type {Map<string, number>} */
@@ -83,11 +89,17 @@ class WebSocketStrategy extends ObservationStrategy {
     /** @type {boolean} */
     #connecting = false;
     /** @type {boolean} */
-    #reconnectPlanned = false;
-    /** @type {boolean} */
     #subscribed = false;
+    /** @type {boolean} */
+    #linked = false;
     /** @type {number} */
-    #attempts = 0;
+    #failures = 0;
+    /** @type {boolean} */
+    #dropping = false;
+    /** @type {(() => void) | null} */
+    #retryCancel = null;
+    /** @type {ReturnType<typeof setInterval> | null} */
+    #statusTimer = null;
     /** @type {number} */
     #keepaliveSeconds = 10;
     /** @type {ReturnType<typeof setTimeout> | null} */
@@ -98,10 +110,20 @@ class WebSocketStrategy extends ObservationStrategy {
     #socket = null;
     /** @type {string} */
     #conduitId = '';
+    /** @type {string[]} */
+    #logins = [];
     /** @type {TwitchUser[]} */
     #users = [];
     /** @type {Map<string, StreamResponse>} */
     #live = new Map();
+
+    /**
+     * Свежие данные Twitch уже есть. Пока связь потеряна, чаты молчат.
+     * @returns {boolean}
+     */
+    notificationsEnabled() {
+        return this.#linked;
+    }
 
     /**
      * Подключает сокет, привязывает его к conduit и подписывается на каналы.
@@ -116,21 +138,35 @@ class WebSocketStrategy extends ObservationStrategy {
         }
 
         this.#observer = observer;
-        this.#users = await this.#client.getUsers(logins);
-        if (this.#users.length === 0) {
-            throw new TwitchError('Twitch не нашёл указанные каналы');
-        }
-
-        this.#conduitId = await this.#client.ensureConduit();
+        this.#logins = logins.slice();
         restoreLiveSet(logins, this.#restored, this.#live, this.#shownAt);
         this.#running = true;
+        this.#armStatus();
         try {
+            await this.#prepareUsers();
             await this.#open(this.#url, true);
-            await this.#syncLive();
+            const snapshot = await this.#syncLive();
+            if (!this.#running) {
+                return;
+            }
+            if (!snapshot) {
+                this.#pauseForRetry('опрос Helix не выполнен');
+                return;
+            }
+            this.#linked = true;
+            this.#failures = 0;
             this.#startPreviewTimer();
+            console.log('Twitch: подключен, уведомления идут.');
         } catch (error) {
-            await this.stop();
-            throw error;
+            if (!this.#running) {
+                return;
+            }
+            const message = error instanceof Error ? error.message : String(error);
+            if (message.includes('не нашёл указанные каналы')) {
+                await this.stop();
+                throw error;
+            }
+            this.#pauseForRetry(message);
         }
     }
 
@@ -140,13 +176,12 @@ class WebSocketStrategy extends ObservationStrategy {
      */
     async stop() {
         this.#running = false;
+        this.#linked = false;
+        this.#cancelRetry();
         this.#clearKeepalive();
         this.#clearPreviewTimer();
-        const socket = this.#socket;
-        this.#socket = null;
-        if (socket) {
-            socket.close();
-        }
+        this.#clearStatus();
+        this.#dropSocket();
     }
 
     /**
@@ -167,15 +202,18 @@ class WebSocketStrategy extends ObservationStrategy {
         this.#socket = socket;
         try {
             await this.#waitWelcome(socket, subscribe);
-            this.#attempts = 0;
             if (previous && previous !== socket) {
+                this.#dropping = true;
                 previous.close();
+                this.#dropping = false;
             }
         } catch (error) {
             if (this.#socket === socket) {
                 this.#socket = previous;
             }
+            this.#dropping = true;
             socket.close();
+            this.#dropping = false;
             throw error;
         } finally {
             this.#connecting = false;
@@ -225,8 +263,8 @@ class WebSocketStrategy extends ObservationStrategy {
                     return;
                 }
 
-                if (this.#socket === socket && this.#running && !this.#connecting) {
-                    this.#scheduleReconnect('соединение закрыто');
+                if (this.#socket === socket && this.#running && !this.#connecting && !this.#dropping) {
+                    this.#pauseForRetry('соединение закрыто');
                 }
             });
         });
@@ -284,7 +322,7 @@ class WebSocketStrategy extends ObservationStrategy {
             if (next.length > 0) {
                 void this.#open(next, false).catch((error) => {
                     const reason = error instanceof Error ? error.message : 'reconnect';
-                    this.#scheduleReconnect(reason);
+                    this.#pauseForRetry(reason);
                 });
             }
             return;
@@ -314,26 +352,32 @@ class WebSocketStrategy extends ObservationStrategy {
 
     /**
      * Сообщает о стримах, которые уже идут. Подписка EventSub их сама не присылает.
-     * @returns {Promise<void>}
+     * @returns {Promise<boolean>}
      */
     async #syncLive() {
         if (!this.#running) {
-            return;
+            return false;
         }
 
         const logins = this.#users.map(user => user.login);
+        if (logins.length === 0) {
+            return false;
+        }
+
         try {
             const statuses = await this.#client.getStreamStatuses(logins);
             if (!this.#running) {
-                return;
+                return false;
             }
 
             this.#applySnapshot(statuses);
             const live = statuses.filter(status => status.isLive).length;
             console.log(`В эфире сейчас ${live} из ${logins.length}`);
+            return true;
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             console.log(`Текущие стримы не получены: ${message}`);
+            return false;
         }
     }
 
@@ -540,7 +584,7 @@ class WebSocketStrategy extends ObservationStrategy {
      * Заменяет превью у стримов, которые давно не меняли название и игру.
      */
     #emitDuePreviews() {
-        if (!this.#running) {
+        if (!this.#running || !this.#linked) {
             return;
         }
 
@@ -561,47 +605,156 @@ class WebSocketStrategy extends ObservationStrategy {
     }
 
     /**
-     * @param {string} reason
+     * @returns {Promise<void>}
      */
-    #scheduleReconnect(reason) {
-        if (!this.#running || this.#reconnectPlanned || this.#connecting) {
-            return;
+    async #prepareUsers() {
+        if (this.#users.length === 0) {
+            this.#users = await this.#client.getUsers(this.#logins);
+            if (this.#users.length === 0) {
+                throw new TwitchError('Twitch не нашёл указанные каналы');
+            }
         }
-
-        this.#reconnectPlanned = true;
-        void this.#reconnect(reason).finally(() => {
-            this.#reconnectPlanned = false;
-        });
+        if (this.#conduitId.length === 0) {
+            this.#conduitId = await this.#client.ensureConduit();
+        }
     }
 
     /**
+     * Данные не приходят: чаты молчат, следующая попытка позже предыдущей.
      * @param {string} reason
+     */
+    #pauseForRetry(reason) {
+        if (!this.#running || this.#retryCancel) {
+            return;
+        }
+
+        this.#linked = false;
+        this.#clearPreviewTimer();
+        this.#clearKeepalive();
+        this.#dropSocket();
+        this.#failures += 1;
+        const delay = retryDelayMs(this.#failures);
+        const minutes = retryDelayMinutes(delay);
+        console.log(`Twitch: данных нет (${reason}). Уведомления приостановлены. Следующий опрос через ${minutes} мин.`);
+        this.#retryCancel = this.#schedule(() => {
+            void this.#retryNow();
+        }, delay);
+    }
+
+    /**
      * @returns {Promise<void>}
      */
-    async #reconnect(reason) {
-        if (!this.#running) {
-            return;
-        }
-
-        this.#attempts += 1;
-        if (this.#attempts > MAX_RECONNECTS) {
-            console.log(`WebSocket Twitch остановлен: ${reason}`);
-            await this.stop();
-            return;
-        }
-
-        await delay(1000 * this.#attempts);
+    async #retryNow() {
+        this.#retryCancel = null;
         if (!this.#running) {
             return;
         }
 
         try {
-            await this.#open(this.#url, !this.#subscribed);
+            await this.#prepareUsers();
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            console.log(`WebSocket Twitch: ${message}`);
-            await this.#reconnect(reason);
+            if (message.includes('не нашёл указанные каналы')) {
+                console.log(message);
+                await this.stop();
+                return;
+            }
+            this.#pauseForRetry(message);
+            return;
         }
+
+        const ok = await this.#syncLive();
+        if (!this.#running) {
+            return;
+        }
+        if (!ok) {
+            this.#pauseForRetry('опрос Helix не выполнен');
+            return;
+        }
+
+        const resumed = this.#failures > 0;
+        this.#failures = 0;
+        this.#linked = true;
+        this.#startPreviewTimer();
+        if (resumed) {
+            console.log('Twitch: связь восстановлена, уведомления продолжаются.');
+        }
+
+        try {
+            await this.#open(this.#url, !this.#subscribed);
+            if (!this.#running) {
+                return;
+            }
+            console.log('Twitch: подключен, уведомления идут.');
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            console.log(`Twitch: сокет недоступен (${message}). Следующий опрос через 1 мин.`);
+            this.#scheduleOpenRetry();
+        }
+    }
+
+    /**
+     * Helix уже ответил, поэтому чаты не замолкают. Сокет пробуем снова через минуту.
+     */
+    #scheduleOpenRetry() {
+        if (!this.#running || this.#retryCancel) {
+            return;
+        }
+
+        this.#retryCancel = this.#schedule(() => {
+            void this.#retryNow();
+        }, MINUTE_MS);
+    }
+
+    #dropSocket() {
+        const socket = this.#socket;
+        this.#socket = null;
+        if (!socket) {
+            return;
+        }
+
+        this.#dropping = true;
+        socket.close();
+        this.#dropping = false;
+    }
+
+    #cancelRetry() {
+        if (!this.#retryCancel) {
+            return;
+        }
+
+        this.#retryCancel();
+        this.#retryCancel = null;
+    }
+
+    #armStatus() {
+        this.#clearStatus();
+        this.#statusTimer = setInterval(() => {
+            this.#logStatus();
+        }, STATUS_MS);
+    }
+
+    #clearStatus() {
+        if (this.#statusTimer === null) {
+            return;
+        }
+
+        clearInterval(this.#statusTimer);
+        this.#statusTimer = null;
+    }
+
+    #logStatus() {
+        if (!this.#running) {
+            return;
+        }
+
+        if (this.#linked) {
+            console.log('Twitch: подключен, уведомления идут.');
+            return;
+        }
+
+        const minutes = retryDelayMinutes(retryDelayMs(Math.max(this.#failures, 1)));
+        console.log(`Twitch: переподключение, уведомления приостановлены. Следующий опрос через ${minutes} мин.`);
     }
 
     /**
@@ -610,7 +763,7 @@ class WebSocketStrategy extends ObservationStrategy {
     #armKeepalive(seconds) {
         this.#clearKeepalive();
         this.#keepalive = setTimeout(() => {
-            this.#scheduleReconnect('таймаут keepalive');
+            this.#pauseForRetry('таймаут keepalive');
         }, seconds * 1000);
     }
 
@@ -791,10 +944,11 @@ function sameStream(previous, next) {
  * @param {number} ms
  * @returns {Promise<void>}
  */
-function delay(ms) {
-    return new Promise((resolve) => {
-        setTimeout(resolve, ms);
-    });
+function defaultSchedule(fn, ms) {
+    const handle = setTimeout(fn, ms);
+    return () => {
+        clearTimeout(handle);
+    };
 }
 
 module.exports = { WebSocketStrategy };
