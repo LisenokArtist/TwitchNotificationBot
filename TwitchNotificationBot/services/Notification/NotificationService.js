@@ -490,7 +490,11 @@ class NotificationService extends ServiceBase {
 
                         await telegram.client.sendMessage(
                             this.telegramChannelId,
-                            text);
+                            this.#endTelegramText(arg.stream, text),
+                            {
+                                parse_mode: 'HTML',
+                                ...this.telegramRespondThreadId && { message_thread_id: this.telegramRespondThreadId }
+                            });
                         this.#finish(arg.stream, 'telegram');
                         break;
                     }
@@ -723,6 +727,28 @@ class NotificationService extends ServiceBase {
         if (stream.title) {
             lines.push(escapeHtml(stream.title));
         }
+        if (stream.game_name) {
+            lines.push(escapeHtml(stream.game_name));
+        }
+
+        return lines.join('\n');
+    }
+
+    /**
+     * Текст конца эфира: анонс и название стрима со ссылкой на канал.
+     * @param {StreamResponse} stream
+     * @param {string} announcement
+     * @returns {string}
+     */
+    #endTelegramText(stream, announcement) {
+        const login = stream.user_login;
+        const url = `https://www.twitch.tv/${encodeURIComponent(login)}`;
+        const label = stream.title || stream.user_name || login;
+        const lines = [];
+        if (announcement.length > 0) {
+            lines.push(escapeHtml(announcement));
+        }
+        lines.push(`<a href="${url}">${escapeHtml(label)}</a>`);
         if (stream.game_name) {
             lines.push(escapeHtml(stream.game_name));
         }

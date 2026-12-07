@@ -218,6 +218,13 @@ describe('NotificationService stream update', function () {
         resumed.onStreamEnded([stream('Next', 'Just Chatting')]);
         await wait();
         assert.equal(new StreamNotificationCache(file).list().length, 0);
+        const endMessage = /** @type {{ sendMessage: { text: string, options: { parse_mode?: string } } }} */ (
+            telegramCalls.find(call => 'sendMessage' in call)
+        );
+        assert.match(endMessage.sendMessage.text, /Стрим закончился\./);
+        assert.match(endMessage.sendMessage.text, /<a href="https:\/\/www\.twitch\.tv\/bob">Next<\/a>/);
+        assert.match(endMessage.sendMessage.text, /Just Chatting/);
+        assert.equal(endMessage.sendMessage.options.parse_mode, 'HTML');
     });
 });
 
@@ -292,9 +299,10 @@ function notificationService(cache, discordCalls, telegramCalls, discordMessage,
             /**
              * @param {string} chatId
              * @param {string} text
+             * @param {object} [options]
              */
-            async sendMessage(chatId, text) {
-                telegramCalls.push({ sendMessage: { chatId, text } });
+            async sendMessage(chatId, text, options) {
+                telegramCalls.push({ sendMessage: { chatId, text, options } });
             }
         }
     };
