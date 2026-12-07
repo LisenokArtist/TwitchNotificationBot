@@ -11,6 +11,7 @@ const { retryDelayMs, retryDelayMinutes, MINUTE_MS } = require('./retryDelay');
 const DEFAULT_URL = 'wss://eventsub.wss.twitch.tv/ws';
 const WELCOME_TIMEOUT_MS = 10 * 1000;
 const STATUS_MS = 5 * 60 * 1000;
+const KEEPALIVE_GRACE_SECONDS = 10;
 
 /**
  * Минимальный сокет: слушаем сообщения и закрываем соединение.
@@ -295,6 +296,10 @@ class WebSocketStrategy extends ObservationStrategy {
         }
         if (type !== 'session_reconnect') {
             this.#armKeepalive(this.#keepaliveSeconds);
+        }
+
+        if (type === 'session_keepalive') {
+            return;
         }
 
         if (type === 'session_welcome') {
@@ -758,13 +763,15 @@ class WebSocketStrategy extends ObservationStrategy {
     }
 
     /**
+     * Twitch присылает session_keepalive в конце keepalive_timeout_seconds.
+     * Таймер той же длины закрывает сокет раньше сообщения, и тишина без событий выглядит как обрыв.
      * @param {number} seconds
      */
     #armKeepalive(seconds) {
         this.#clearKeepalive();
         this.#keepalive = setTimeout(() => {
-            this.#pauseForRetry('таймаут keepalive');
-        }, seconds * 1000);
+            this.#pauseForRetry('сокет молчит дольше окна keepalive');
+        }, keepaliveWaitMs(seconds));
     }
 
     #clearKeepalive() {
@@ -951,4 +958,13 @@ function defaultSchedule(fn, ms) {
     };
 }
 
-module.exports = { WebSocketStrategy };
+/**
+ * Сколько ждать следующее сообщение сокета. Дольше окна Twitch, чтобы keepalive успел прийти.
+ * @param {number} seconds
+ * @returns {number}
+ */
+function keepaliveWaitMs(seconds) {
+    return (seconds + KEEPALIVE_GRACE_SECONDS) * 1000;
+}
+
+module.exports = { WebSocketStrategy, keepaliveWaitMs };

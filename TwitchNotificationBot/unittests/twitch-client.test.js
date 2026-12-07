@@ -4,6 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { TwitchClient, PollStrategy, WebSocketStrategy, parseTwitchObservation } = require('../twitch');
 const { retryDelayMs } = require('../twitch/retryDelay');
+const { keepaliveWaitMs } = require('../twitch/WebSocketStrategy');
 
 /**
  * @param {number} status
@@ -344,6 +345,7 @@ describe('Twitch observation', function () {
         assert.equal(retryDelayMs(3), 4 * 60 * 1000);
         assert.equal(retryDelayMs(4), 5 * 60 * 1000);
         assert.equal(retryDelayMs(8), 5 * 60 * 1000);
+        assert.equal(keepaliveWaitMs(10), 20 * 1000);
     });
 
     it('reports start, update and end, and keeps the previous stream when helix fails', async function () {
@@ -604,6 +606,12 @@ describe('Twitch observation', function () {
             payload: { session: { id: 'sess-1', keepalive_timeout_seconds: 30 } }
         });
         await starting;
+        socket.receive({
+            metadata: { message_type: 'session_keepalive' },
+            payload: {}
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(strategy.notificationsEnabled(), true);
         assert.equal(observer.started.length, 1);
         assert.equal(observer.started[0][0].user_login, 'bob');
         assert.equal(streamReads, 1);
