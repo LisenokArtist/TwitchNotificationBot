@@ -10,7 +10,6 @@ const { retryDelayMs, retryDelayMinutes, MINUTE_MS } = require('./retryDelay');
 
 const DEFAULT_URL = 'wss://eventsub.wss.twitch.tv/ws';
 const WELCOME_TIMEOUT_MS = 10 * 1000;
-const STATUS_MS = 5 * 60 * 1000;
 const KEEPALIVE_GRACE_SECONDS = 10;
 
 /**
@@ -99,8 +98,8 @@ class WebSocketStrategy extends ObservationStrategy {
     #dropping = false;
     /** @type {(() => void) | null} */
     #retryCancel = null;
-    /** @type {ReturnType<typeof setInterval> | null} */
-    #statusTimer = null;
+    /** @type {string} */
+    #linkState = '';
     /** @type {number} */
     #keepaliveSeconds = 10;
     /** @type {ReturnType<typeof setTimeout> | null} */
@@ -142,7 +141,6 @@ class WebSocketStrategy extends ObservationStrategy {
         this.#logins = logins.slice();
         restoreLiveSet(logins, this.#restored, this.#live, this.#shownAt);
         this.#running = true;
-        this.#armStatus();
         try {
             await this.#prepareUsers();
             await this.#open(this.#url, true);
@@ -157,7 +155,7 @@ class WebSocketStrategy extends ObservationStrategy {
             this.#linked = true;
             this.#failures = 0;
             this.#startPreviewTimer();
-            console.log('Twitch: подключен, уведомления идут.');
+            this.#noteState('up', 'Twitch: подключен, уведомления идут.');
         } catch (error) {
             if (!this.#running) {
                 return;
@@ -178,10 +176,10 @@ class WebSocketStrategy extends ObservationStrategy {
     async stop() {
         this.#running = false;
         this.#linked = false;
+        this.#linkState = '';
         this.#cancelRetry();
         this.#clearKeepalive();
         this.#clearPreviewTimer();
-        this.#clearStatus();
         this.#dropSocket();
     }
 
@@ -640,7 +638,7 @@ class WebSocketStrategy extends ObservationStrategy {
         this.#failures += 1;
         const delay = retryDelayMs(this.#failures);
         const minutes = retryDelayMinutes(delay);
-        console.log(`Twitch: данных нет (${reason}). Уведомления приостановлены. Следующий опрос через ${minutes} мин.`);
+        this.#noteState('down', `Twitch: данных нет (${reason}). Уведомления приостановлены. Следующий опрос через ${minutes} мин.`);
         this.#retryCancel = this.#schedule(() => {
             void this.#retryNow();
         }, delay);
@@ -677,23 +675,19 @@ class WebSocketStrategy extends ObservationStrategy {
             return;
         }
 
-        const resumed = this.#failures > 0;
         this.#failures = 0;
         this.#linked = true;
         this.#startPreviewTimer();
-        if (resumed) {
-            console.log('Twitch: связь восстановлена, уведомления продолжаются.');
-        }
 
         try {
             await this.#open(this.#url, !this.#subscribed);
             if (!this.#running) {
                 return;
             }
-            console.log('Twitch: подключен, уведомления идут.');
+            this.#noteState('up', 'Twitch: подключен, уведомления идут.');
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            console.log(`Twitch: сокет недоступен (${message}). Следующий опрос через 1 мин.`);
+            this.#noteState('socket', `Twitch: сокет недоступен (${message}). Следующий опрос через 1 мин.`);
             this.#scheduleOpenRetry();
         }
     }
@@ -732,34 +726,18 @@ class WebSocketStrategy extends ObservationStrategy {
         this.#retryCancel = null;
     }
 
-    #armStatus() {
-        this.#clearStatus();
-        this.#statusTimer = setInterval(() => {
-            this.#logStatus();
-        }, STATUS_MS);
-    }
-
-    #clearStatus() {
-        if (this.#statusTimer === null) {
+    /**
+     * Пишет строку состояния один раз. Повтор того же состояния в лог не попадает.
+     * @param {string} state
+     * @param {string} line
+     */
+    #noteState(state, line) {
+        if (this.#linkState === state) {
             return;
         }
 
-        clearInterval(this.#statusTimer);
-        this.#statusTimer = null;
-    }
-
-    #logStatus() {
-        if (!this.#running) {
-            return;
-        }
-
-        if (this.#linked) {
-            console.log('Twitch: подключен, уведомления идут.');
-            return;
-        }
-
-        const minutes = retryDelayMinutes(retryDelayMs(Math.max(this.#failures, 1)));
-        console.log(`Twitch: переподключение, уведомления приостановлены. Следующий опрос через ${minutes} мин.`);
+        this.#linkState = state;
+        console.log(line);
     }
 
     /**

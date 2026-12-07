@@ -84,8 +84,8 @@ class PollStrategy extends ObservationStrategy {
     #linked = false;
     /** @type {number} */
     #failures = 0;
-    /** @type {ReturnType<typeof setInterval> | null} */
-    #statusTimer = null;
+    /** @type {string} */
+    #linkState = '';
 
     /**
      * Свежие данные Helix уже получены. Пока идёт переподключение, чаты молчат.
@@ -110,7 +110,6 @@ class PollStrategy extends ObservationStrategy {
 
         restoreLiveSet(this.#logins, this.#restored, this.#live, this.#shownAt);
         this.#running = true;
-        this.#armStatus();
         await this.#tick();
     }
 
@@ -120,7 +119,7 @@ class PollStrategy extends ObservationStrategy {
      */
     async stop() {
         this.#running = false;
-        this.#clearStatus();
+        this.#linkState = '';
         this.#clock.stop();
     }
 
@@ -147,7 +146,7 @@ class PollStrategy extends ObservationStrategy {
             if (wasDown) {
                 this.#clock.stop();
                 this.#clock.every(() => this.#tick(), this.#intervalMs);
-                console.log(hadFailures
+                this.#noteState('up', hadFailures
                     ? 'Twitch: связь восстановлена, уведомления продолжаются.'
                     : 'Twitch: подключен, уведомления идут.');
             }
@@ -171,39 +170,23 @@ class PollStrategy extends ObservationStrategy {
         this.#failures += 1;
         const delay = retryDelayMs(this.#failures);
         const minutes = retryDelayMinutes(delay);
-        console.log(`Twitch: данных нет (${reason}). Уведомления приостановлены. Следующий опрос через ${minutes} мин.`);
+        this.#noteState('down', `Twitch: данных нет (${reason}). Уведомления приостановлены. Следующий опрос через ${minutes} мин.`);
         this.#clock.stop();
         this.#clock.every(() => this.#tick(), delay);
     }
 
-    #armStatus() {
-        this.#clearStatus();
-        this.#statusTimer = setInterval(() => {
-            this.#logStatus();
-        }, 5 * 60 * 1000);
-    }
-
-    #clearStatus() {
-        if (this.#statusTimer === null) {
+    /**
+     * Пишет строку состояния один раз. Повтор того же состояния в лог не попадает.
+     * @param {string} state
+     * @param {string} line
+     */
+    #noteState(state, line) {
+        if (this.#linkState === state) {
             return;
         }
 
-        clearInterval(this.#statusTimer);
-        this.#statusTimer = null;
-    }
-
-    #logStatus() {
-        if (!this.#running) {
-            return;
-        }
-
-        if (this.#linked) {
-            console.log('Twitch: подключен, уведомления идут.');
-            return;
-        }
-
-        const minutes = retryDelayMinutes(retryDelayMs(this.#failures));
-        console.log(`Twitch: переподключение, уведомления приостановлены. Следующий опрос через ${minutes} мин.`);
+        this.#linkState = state;
+        console.log(line);
     }
 
     /**
