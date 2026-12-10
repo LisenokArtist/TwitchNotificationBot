@@ -226,6 +226,84 @@ describe('NotificationService stream update', function () {
         assert.match(endMessage.sendMessage.text, /Just Chatting/);
         assert.equal(endMessage.sendMessage.options.parse_mode, 'HTML');
     });
+
+    it('asks Helix for a missing preview and sends that picture', async function () {
+        previousFetch = global.fetch;
+        /** @type {string[]} */
+        const fetched = [];
+        global.fetch = async (input) => {
+            fetched.push(String(input));
+            return new Response(Buffer.from('jpeg-bytes'), { status: 200 });
+        };
+
+        /** @type {object[]} */
+        const discordCalls = [];
+        /** @type {object[]} */
+        const telegramCalls = [];
+        /** @type {string[][]} */
+        const asked = [];
+        const service = openService(discordCalls, telegramCalls, async (logins) => {
+            asked.push(logins);
+            return [{
+                user_login: 'bob',
+                user_name: 'Bob',
+                title: 'Next',
+                game_name: 'Just Chatting',
+                thumbnail_url: 'https://cdn.example/{width}x{height}.jpg'
+            }];
+        });
+        service.retryInSeconds = 0;
+        service.onStreamStarted([stream('Hello')]);
+        await wait();
+
+        const fresh = stream('Next', 'Just Chatting');
+        fresh.thumbnail_url = '';
+        service.onStreamUpdated([fresh]);
+        await wait();
+
+        assert.deepEqual(asked, [['bob']]);
+        assert.equal(fetched.includes('https://cdn.example/1280x720.jpg'), true);
+        const discordEdit = /** @type {{ edit: { files?: unknown[] } }} */ (discordCalls.at(-1)).edit;
+        assert.equal(discordEdit.files?.length, 1);
+        assert.equal(telegramCalls.some(call => 'editMessageMedia' in call), true);
+        assert.equal(service.queue.length, 0);
+    });
+
+    it('keeps the previous picture when Helix still has no preview', async function () {
+        previousFetch = global.fetch;
+        global.fetch = async () => new Response(Buffer.from('jpeg-bytes'), { status: 200 });
+
+        /** @type {object[]} */
+        const discordCalls = [];
+        /** @type {object[]} */
+        const telegramCalls = [];
+        const service = openService(discordCalls, telegramCalls, async () => []);
+        service.retryInSeconds = 0;
+        service.onStreamStarted([stream('Hello')]);
+        await wait();
+        discordCalls.length = 0;
+        telegramCalls.length = 0;
+
+        const fresh = stream('Next', 'Just Chatting');
+        fresh.thumbnail_url = '';
+        service.onStreamUpdated([fresh]);
+        await wait();
+
+        const discordEdit = /** @type {{ edit: { files?: unknown[], attachments?: unknown[], embeds: { data: { image?: { url?: string }, title?: string } }[] } }} */ (
+            discordCalls[0]
+        ).edit;
+        assert.equal(discordEdit.embeds[0].data.title, 'Next');
+        assert.equal(discordEdit.embeds[0].data.image?.url, 'attachment://preview.jpg');
+        assert.equal(discordEdit.files, undefined);
+        assert.equal(discordEdit.attachments, undefined);
+        const caption = /** @type {{ editMessageCaption: { caption?: string, options: { message_id?: number } } }} */ (
+            telegramCalls[0]
+        ).editMessageCaption;
+        assert.equal(caption.options.message_id, 7);
+        assert.match(caption.caption ?? '', /Next/);
+        assert.equal(telegramCalls.some(call => 'editMessageMedia' in call), false);
+        assert.equal(service.queue.length, 0);
+    });
 });
 
 /**
@@ -233,6 +311,81 @@ describe('NotificationService stream update', function () {
  */
 function wait() {
     return new Promise((resolve) => setTimeout(resolve, 30));
+}
+
+/**
+ * @param {object[]} discordCalls
+ * @param {object[]} telegramCalls
+ * @param {(logins: string[]) => Promise<object[]>} getStreams
+ */
+function openService(discordCalls, telegramCalls, getStreams) {
+    const discordMessage = {
+        /**
+         * @param {object} payload
+         */
+        async edit(payload) {
+            discordCalls.push({ edit: payload });
+            return discordMessage;
+        }
+    };
+    const discord = {
+        /**
+         * @returns {Promise<object>}
+         */
+        async getRespondChannel() {
+            return {
+                /**
+                 * @param {object} payload
+                 */
+                async send(payload) {
+                    discordCalls.push({ send: payload });
+                    return discordMessage;
+                }
+            };
+        }
+    };
+    const telegram = {
+        client: {
+            /**
+             * @param {string} chatId
+             * @param {Buffer} photo
+             * @param {object} options
+             */
+            async sendPhoto(chatId, photo, options) {
+                telegramCalls.push({ sendPhoto: { chatId, photo, options } });
+                return { message_id: 7 };
+            },
+            /**
+             * @param {object} media
+             * @param {object} extra
+             */
+            async editMessageMedia(media, extra) {
+                telegramCalls.push({ editMessageMedia: { media, extra } });
+                return { message_id: 7 };
+            },
+            /**
+             * @param {string} caption
+             * @param {object} options
+             */
+            async editMessageCaption(caption, options) {
+                telegramCalls.push({ editMessageCaption: { caption, options } });
+            }
+        }
+    };
+    return new NotificationService(
+        {
+            twitchMonitorChannelNames: ['bob'],
+            discordGuildId: '1',
+            discordRespondChannelId: '2',
+            telegramRespondChannelId: '3',
+            telegramRespondThreadId: null,
+            messagesStartAnnouncement: ['Стрим начался!'],
+            messagesEndAnnouncement: ['Стрим закончился.']
+        },
+        /** @type {import('../services/Twitch/TwitchService').TwitchService} */ ({ getStreams }),
+        /** @type {import('../services/Discord/DiscordService').DiscordService} */ (discord),
+        /** @type {import('../services/Telegram/TelegramService').TelegramService} */ (telegram)
+    );
 }
 
 /**

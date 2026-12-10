@@ -342,7 +342,15 @@ class NotificationService extends ServiceBase {
                     case NotificationTypeProvider.Updated: {
                         const announcement = this.#startAnnouncement(arg.stream);
                         const preview = await this.#loadPreview(arg.stream);
-                        const file = new AttachmentBuilder(preview, { name: 'preview.jpg' });
+                        const sent = this.#sent.get(streamKey(arg.stream)) ?? null;
+                        const existing = sent && !sent.discordClosed
+                            ? await this.#openDiscordMessage(channel, sent)
+                            : null;
+                        if (!preview && !existing) {
+                            console.log(`Превью ${arg.stream.user_login} нет, отправка ждёт адрес.`);
+                            return false;
+                        }
+
                         const embed = this.#buildEmbedMessage(
                             arg.stream,
                             arg.type === NotificationTypeProvider.Started ? discord.client?.user || undefined : undefined,
@@ -350,15 +358,11 @@ class NotificationService extends ServiceBase {
                             undefined,
                             'attachment://preview.jpg'
                         );
-                        const sent = this.#sent.get(streamKey(arg.stream)) ?? null;
-                        const existing = sent && !sent.discordClosed
-                            ? await this.#openDiscordMessage(channel, sent)
-                            : null;
-                        if (arg.type === NotificationTypeProvider.Started && !existing) {
+                        if (arg.type === NotificationTypeProvider.Started && !existing && preview) {
                             const message = await channel.send({
                                 content: announcement,
                                 embeds: [embed],
-                                files: [file]
+                                files: [new AttachmentBuilder(preview, { name: 'preview.jpg' })]
                             });
                             this.#remember(arg.stream, { discord: message });
                             break;
@@ -368,10 +372,20 @@ class NotificationService extends ServiceBase {
                             return false;
                         }
 
+                        if (!preview) {
+                            console.log(`Превью ${arg.stream.user_login} нет, остаётся прошлая картинка.`);
+                            const edited = await existing.edit({
+                                content: announcement,
+                                embeds: [embed]
+                            });
+                            this.#remember(arg.stream, { discord: edited });
+                            break;
+                        }
+
                         const edited = await existing.edit({
                             content: announcement,
                             embeds: [embed],
-                            files: [file],
+                            files: [new AttachmentBuilder(preview, { name: 'preview.jpg' })],
                             attachments: []
                         });
                         this.#remember(arg.stream, { discord: edited });
@@ -458,7 +472,12 @@ class NotificationService extends ServiceBase {
                         const options = this.#buildTelegramOptions(arg.type, arg.stream, caption);
                         const sent = this.#sent.get(streamKey(arg.stream)) ?? null;
                         const messageId = sent && !sent.telegramClosed ? sent.telegramMessageId : null;
-                        if (arg.type === NotificationTypeProvider.Started && messageId == null) {
+                        if (!preview && messageId == null) {
+                            console.log(`Превью ${arg.stream.user_login} нет, отправка ждёт адрес.`);
+                            return false;
+                        }
+
+                        if (arg.type === NotificationTypeProvider.Started && messageId == null && preview) {
                             const message = await telegram.client.sendPhoto(
                                 this.telegramChannelId,
                                 preview,
@@ -476,6 +495,13 @@ class NotificationService extends ServiceBase {
 
                         if (messageId == null) {
                             return false;
+                        }
+
+                        if (!preview) {
+                            console.log(`Превью ${arg.stream.user_login} нет, остаётся прошлая картинка.`);
+                            await this.#editTelegramCaption(messageId, caption, options.reply_markup);
+                            this.#remember(arg.stream, { telegramMessageId: messageId });
+                            break;
                         }
 
                         await this.#editTelegramPhoto(messageId, preview, caption, options.reply_markup);
@@ -663,8 +689,10 @@ class NotificationService extends ServiceBase {
 
     /**
      * Скачивает превью один раз для пары Discord и Telegram.
+     * Пустой адрес сначала запрашивается у Helix. Если его снова нет, возвращает null:
+     * у уже отправленной карточки остаётся прошлая картинка.
      * @param {StreamResponse} stream
-     * @returns {Promise<Buffer>}
+     * @returns {Promise<Buffer|null>}
      */
     async #loadPreview(stream) {
         const key = `${stream.user_login}|${stream.title}|${stream.game_name}`;
@@ -673,8 +701,9 @@ class NotificationService extends ServiceBase {
             return cached.buffer;
         }
 
-        if (typeof stream.thumbnail_url !== 'string' || stream.thumbnail_url.length === 0) {
-            throw new Error('У стрима нет адреса превью');
+        await this.#ensureThumbnail(stream);
+        if (!hasThumbnail(stream)) {
+            return null;
         }
 
         const url = stream.thumbnail_url.replaceAll('{width}', '1280').replaceAll('{height}', '720');
@@ -686,6 +715,33 @@ class NotificationService extends ServiceBase {
         const buffer = Buffer.from(await response.arrayBuffer());
         this.#previewCache = { key, buffer, at: Date.now() };
         return buffer;
+    }
+
+    /**
+     * Добирает адрес превью у Helix, если в событии его не было.
+     * @param {StreamResponse} stream
+     * @returns {Promise<void>}
+     */
+    async #ensureThumbnail(stream) {
+        if (hasThumbnail(stream)) {
+            return;
+        }
+
+        const twitch = this.twitch;
+        if (!twitch || typeof twitch.getStreams !== 'function') {
+            return;
+        }
+
+        try {
+            const live = await twitch.getStreams([stream.user_login]);
+            const match = live.find(item => item.user_login.toLowerCase() === stream.user_login.toLowerCase());
+            if (match && hasThumbnail(match)) {
+                stream.thumbnail_url = match.thumbnail_url;
+            }
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            console.log(`Превью ${stream.user_login} не запрошено: ${message}`);
+        }
     }
 
     /**
@@ -788,6 +844,27 @@ class NotificationService extends ServiceBase {
             await fs.promises.rm(file, { force: true });
         }
     }
+
+    /**
+     * Меняет подпись уже отправленного фото и оставляет прежнюю картинку.
+     * @param {number} messageId
+     * @param {string} caption
+     * @param {object|undefined} replyMarkup
+     * @returns {Promise<void>}
+     */
+    async #editTelegramCaption(messageId, caption, replyMarkup) {
+        const client = this.telegram.client;
+        if (!client) {
+            throw new Error('Telegram client is not started');
+        }
+
+        await client.editMessageCaption(caption, {
+            chat_id: this.telegramChannelId,
+            message_id: messageId,
+            parse_mode: 'HTML',
+            ...replyMarkup && { reply_markup: replyMarkup }
+        });
+    }
 }
 
 /**
@@ -835,6 +912,14 @@ function readMessageId(message) {
 
     const id = /** @type {{ message_id?: unknown }} */ (message).message_id;
     return typeof id === 'number' ? id : null;
+}
+
+/**
+ * @param {StreamResponse} stream
+ * @returns {boolean}
+ */
+function hasThumbnail(stream) {
+    return typeof stream.thumbnail_url === 'string' && stream.thumbnail_url.length > 0;
 }
 
 /**
